@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "saved_at": "2026-11-30T08:00:00Z",
+  "instances": [
+    {
+      "id": "legacy-a",
+      "service": "checkout",
+      "address": "127.0.0.1:18081",
+      "generation": 7,
+      "running": true,
+      "startup": true,
+      "ready": true,
+      "live": true,
+      "observed_at": "2026-11-30T08:00:00Z"
+    },
+    {
+      "id": "legacy-b",
+      "service": "checkout",
+      "address": "127.0.0.1:18082",
+      "generation": 2,
+      "running": true,
+      "startup": true,
+      "ready": false,
+      "live": true,
+      "observed_at": "2026-11-30T08:00:00Z"
+    }
+  ],
+  "endpoints": [
+    {
+      "service": "checkout",
+      "instance": "legacy-a",
+      "address": "127.0.0.1:18081",
+      "generation": 7,
+      "published": true
+    },
+    {
+      "service": "checkout",
+      "instance": "legacy-b",
+      "address": "127.0.0.1:18082",
+      "generation": 2,
+      "published": false
+    }
+  ]
+}
