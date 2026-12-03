@@ -209,6 +209,8 @@ func status(err error) int {
 		return 404
 	case errors.Is(err, lifecycle.ErrStaleGeneration), errors.Is(err, probe.ErrStale), errors.Is(err, probe.ErrOutOfOrder):
 		return 409
+	case errors.Is(err, ErrPersistence):
+		return http.StatusInternalServerError
 	default:
 		return 422
 	}

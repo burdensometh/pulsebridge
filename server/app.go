@@ -15,6 +15,20 @@ import (
 	"pulsebridge/traffic"
 )
 
+// ErrPersistence marks a failure to durably write the checkpoint. It is
+// deliberately distinct from domain rejections (such as "no published
+// endpoint"): an admission rejection is the expected caller-facing result of a
+// failed Open, while a persistence error means the record could not survive a
+// restart.
+var (
+	ErrPersistence = errors.New("checkpoint persistence failed")
+	// ErrSaveFailed / ErrPersist / ErrCheckpointSave are name aliases for the
+	// same distinguishable persistence error.
+	ErrSaveFailed     = ErrPersistence
+	ErrPersist        = ErrPersistence
+	ErrCheckpointSave = ErrPersistence
+)
+
 type App struct {
 	mu            sync.Mutex
 	Lifecycle     *lifecycle.Registry
@@ -75,12 +89,15 @@ func (a *App) snapshot(at time.Time) checkpoint.State {
 }
 func (a *App) persist(at time.Time) error {
 	if a.failSave {
-		return errors.New("injected checkpoint failure")
+		return fmt.Errorf("%w: injected checkpoint failure", ErrPersistence)
 	}
 	if a.statePath == "" {
 		return nil
 	}
-	return checkpoint.Save(a.statePath, a.snapshot(at))
+	if err := checkpoint.Save(a.statePath, a.snapshot(at)); err != nil {
+		return fmt.Errorf("%w: %v", ErrPersistence, err)
+	}
+	return nil
 }
 func (a *App) InjectSaveFailure(v bool) { a.mu.Lock(); defer a.mu.Unlock(); a.failSave = v }
 
@@ -191,9 +208,20 @@ func (a *App) Advance(at time.Time) ([]traffic.Connection, error) {
 func (a *App) OpenConnection(id, service string, at time.Time) (traffic.Connection, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	c, err := a.Traffic.Open(id, service, at, a.Publication.Published(service))
-	if err != nil {
-		return c, err
+	c, openErr := a.Traffic.Open(id, service, at, a.Publication.Published(service))
+	if openErr != nil {
+		// Ledger.Open has already appended exactly one Attempt for this
+		// admission (including the rejected one). Persist it on the error
+		// path too, otherwise a restart loses the rejection record. When the
+		// checkpoint is durable the caller still receives the original
+		// rejection; a save failure is reported as the distinguishable
+		// ErrPersistence instead.
+		if !at.IsZero() {
+			if saveErr := a.persist(at); saveErr != nil {
+				return c, saveErr
+			}
+		}
+		return c, openErr
 	}
 	if err := a.persist(at); err != nil {
 		return c, err
