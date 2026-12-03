@@ -25,6 +25,7 @@ func (h *HTTP) routes() {
 	h.mux.HandleFunc("/v1/instances/", h.instanceAction)
 	h.mux.HandleFunc("/v1/observations", h.observations)
 	h.mux.HandleFunc("/v1/endpoints", h.endpoints)
+	h.mux.HandleFunc("/v1/capacity", h.capacity)
 	h.mux.HandleFunc("/v1/traffic/", h.traffic)
 	h.mux.HandleFunc("/v1/advance", h.advance)
 	h.mux.HandleFunc("/v1/snapshot", h.snapshot)
@@ -116,6 +117,13 @@ func (h *HTTP) endpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, 200, h.App.Publication.Published(r.URL.Query().Get("service")))
+}
+func (h *HTTP) capacity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		method(w)
+		return
+	}
+	write(w, 200, h.App.Capacities(r.URL.Query().Get("service")))
 }
 func (h *HTTP) traffic(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")

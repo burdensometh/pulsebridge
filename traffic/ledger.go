@@ -10,6 +10,11 @@ import (
 	"pulsebridge/publisher"
 )
 
+var (
+	ErrNoEndpoint         = errors.New("no published endpoint")
+	ErrNoEndpointCapacity = errors.New("no published endpoint with available capacity")
+)
+
 type ConnectionState string
 
 const (
@@ -51,34 +56,106 @@ func NewLedger() *Ledger {
 	return &Ledger{connections: map[string]Connection{}, next: 1, cursor: map[string]int{}}
 }
 
+// capKey identifies the slot pool of one instance generation. Slots are
+// never stored as a counter: live usage is derived from open and draining
+// connections, so a late close from an old generation cannot release slots
+// belonging to the generation that replaced it.
+type capKey struct {
+	Instance   string
+	Generation uint64
+}
+
+func (l *Ledger) liveCountLocked() map[capKey]int {
+	live := map[capKey]int{}
+	for _, c := range l.connections {
+		if c.State == ConnOpen || c.State == ConnDraining {
+			live[capKey{c.Instance, c.Generation}]++
+		}
+	}
+	return live
+}
+
+// Capacity reports the slot usage of a set of endpoints. MaxConnections of 0
+// means unlimited; Available is -1 for unlimited pools.
+type Capacity struct {
+	Endpoint       string `json:"endpoint"`
+	Service        string `json:"service"`
+	Instance       string `json:"instance"`
+	Generation     uint64 `json:"generation"`
+	MaxConnections int    `json:"max_connections"`
+	Live           int    `json:"live_connections"`
+	Available      int    `json:"available_connections"`
+}
+
+func (l *Ledger) Capacities(endpoints []publisher.Endpoint) []Capacity {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	live := l.liveCountLocked()
+	out := make([]Capacity, 0, len(endpoints))
+	for _, ep := range endpoints {
+		used := live[capKey{ep.Instance, ep.Generation}]
+		c := Capacity{Endpoint: ep.ID, Service: ep.Service, Instance: ep.Instance, Generation: ep.Generation, MaxConnections: ep.MaxConnections, Live: used, Available: -1}
+		if ep.MaxConnections > 0 {
+			c.Available = ep.MaxConnections - used
+			if c.Available < 0 {
+				c.Available = 0
+			}
+		}
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Endpoint < out[j].Endpoint })
+	return out
+}
+
 func (l *Ledger) Open(id, service string, at time.Time, endpoints []publisher.Endpoint) (Connection, error) {
 	if id == "" || service == "" || at.IsZero() {
 		return Connection{}, errors.New("connection id, service and timestamp required")
 	}
+	sort.Slice(endpoints, func(i, j int) bool { return endpoints[i].ID < endpoints[j].ID })
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Idempotent retry: the same connection id always resolves to the
+	// connection it already owns. It neither records another attempt nor
+	// consumes another slot, even if the original has since closed.
+	if existing, ok := l.connections[id]; ok {
+		if existing.Service != service {
+			err := errors.New("connection id already exists for another service")
+			l.attempts = append(l.attempts, Attempt{ID: l.next, Service: service, At: at, Reason: err.Error()})
+			l.next++
+			return Connection{}, err
+		}
+		return existing, nil
+	}
+	attempt := Attempt{ID: l.next, Service: service, At: at}
+	l.next++
 	valid := make([]publisher.Endpoint, 0)
 	for _, e := range endpoints {
 		if e.Published && e.Service == service {
 			valid = append(valid, e)
 		}
 	}
-	sort.Slice(valid, func(i, j int) bool { return valid[i].ID < valid[j].ID })
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	attempt := Attempt{ID: l.next, Service: service, At: at}
-	l.next++
-	if _, exists := l.connections[id]; exists {
-		attempt.Reason = "connection id already exists"
-		l.attempts = append(l.attempts, attempt)
-		return Connection{}, errors.New(attempt.Reason)
-	}
 	if len(valid) == 0 {
-		attempt.Reason = "no published endpoint"
+		attempt.Reason = ErrNoEndpoint.Error()
 		l.attempts = append(l.attempts, attempt)
-		return Connection{}, errors.New(attempt.Reason)
+		return Connection{}, ErrNoEndpoint
 	}
-	idx := l.cursor[service] % len(valid)
+	live := l.liveCountLocked()
+	available := make([]publisher.Endpoint, 0, len(valid))
+	for _, ep := range valid {
+		if ep.MaxConnections > 0 && live[capKey{ep.Instance, ep.Generation}] >= ep.MaxConnections {
+			continue
+		}
+		available = append(available, ep)
+	}
+	if len(available) == 0 {
+		// Full endpoints stay published and visible; only new routing is refused.
+		attempt.Reason = ErrNoEndpointCapacity.Error()
+		l.attempts = append(l.attempts, attempt)
+		return Connection{}, ErrNoEndpointCapacity
+	}
+	idx := l.cursor[service] % len(available)
 	l.cursor[service]++
-	ep := valid[idx]
+	ep := available[idx]
 	c := Connection{ID: id, Service: service, Endpoint: ep.ID, Instance: ep.Instance, Generation: ep.Generation, State: ConnOpen, OpenedAt: at, Revision: attempt.ID}
 	l.connections[id] = c
 	attempt.Accepted = true

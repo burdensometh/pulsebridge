@@ -85,17 +85,18 @@ func (a *App) persist(at time.Time) error {
 func (a *App) InjectSaveFailure(v bool) { a.mu.Lock(); defer a.mu.Unlock(); a.failSave = v }
 
 type CreateRequest struct {
-	ID         string    `json:"id"`
-	Service    string    `json:"service"`
-	Address    string    `json:"address"`
-	Generation uint64    `json:"generation"`
-	At         time.Time `json:"at"`
+	ID             string    `json:"id"`
+	Service        string    `json:"service"`
+	Address        string    `json:"address"`
+	Generation     uint64    `json:"generation"`
+	MaxConnections int       `json:"max_connections"`
+	At             time.Time `json:"at"`
 }
 
 func (a *App) Create(req CreateRequest) (lifecycle.Instance, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	i, err := a.Lifecycle.Create(req.ID, req.Service, req.Address, req.Generation, req.At)
+	i, err := a.Lifecycle.Create(req.ID, req.Service, req.Address, req.Generation, req.MaxConnections, req.At)
 	if err != nil {
 		return i, err
 	}
@@ -216,6 +217,14 @@ func (a *App) Snapshot(at time.Time) checkpoint.State {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.snapshot(at)
+}
+
+// Capacities reports live slot usage for the published endpoints of a service.
+// Full endpoints remain included so callers can see they are healthy but full.
+func (a *App) Capacities(service string) []traffic.Capacity {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Traffic.Capacities(a.Publication.Published(service))
 }
 func (a *App) Validate() error {
 	for _, e := range a.Publication.Published("") {

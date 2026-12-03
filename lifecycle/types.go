@@ -23,6 +23,7 @@ type Instance struct {
 	Address          string    `json:"address"`
 	Generation       uint64    `json:"generation"`
 	Phase            Phase     `json:"phase"`
+	MaxConnections   int       `json:"max_connections"`
 	CreatedAt        time.Time `json:"created_at"`
 	StartedAt        time.Time `json:"started_at,omitempty"`
 	TerminationAt    time.Time `json:"termination_at,omitempty"`
@@ -66,16 +67,19 @@ func NewRegistry() *Registry {
 	return &Registry{instances: make(map[string]Instance), next: 1}
 }
 
-func (r *Registry) Create(id, service, address string, generation uint64, at time.Time) (Instance, error) {
+func (r *Registry) Create(id, service, address string, generation uint64, maxConnections int, at time.Time) (Instance, error) {
 	if id == "" || service == "" || address == "" || generation == 0 || at.IsZero() {
 		return Instance{}, fmt.Errorf("create instance: id, service, address, generation and timestamp are required")
+	}
+	if maxConnections < 0 {
+		return Instance{}, fmt.Errorf("max connections must be non-negative")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if prior, ok := r.instances[id]; ok && generation <= prior.Generation {
 		return Instance{}, fmt.Errorf("%w: current=%d supplied=%d", ErrStaleGeneration, prior.Generation, generation)
 	}
-	item := Instance{ID: id, Service: service, Address: address, Generation: generation, Phase: PhasePending, CreatedAt: at}
+	item := Instance{ID: id, Service: service, Address: address, Generation: generation, Phase: PhasePending, MaxConnections: maxConnections, CreatedAt: at}
 	r.appendLocked(&item, EventCreated, at, time.Time{})
 	r.instances[id] = item
 	return item, nil

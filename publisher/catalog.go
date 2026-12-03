@@ -17,6 +17,7 @@ type Endpoint struct {
 	Instance         string    `json:"instance"`
 	Generation       uint64    `json:"generation"`
 	Published        bool      `json:"published"`
+	MaxConnections   int       `json:"max_connections"`
 	Revision         uint64    `json:"revision"`
 	DecisionRevision uint64    `json:"decision_revision"`
 	PublishedAt      time.Time `json:"published_at,omitempty"`
@@ -53,8 +54,8 @@ func (c *Catalog) Apply(i lifecycle.Instance, d qualification.Decision, at time.
 	if ok && old.Generation > i.Generation {
 		return Endpoint{}, false, fmt.Errorf("stale generation cannot replace endpoint")
 	}
-	newValue := Endpoint{ID: id, Service: i.Service, Address: i.Address, Instance: i.ID, Generation: i.Generation, Published: d.Eligible, DecisionRevision: d.Revision, Reason: string(d.Reason)}
-	if ok && old.Generation == newValue.Generation && old.Published == newValue.Published && old.Address == newValue.Address && old.DecisionRevision == newValue.DecisionRevision {
+	newValue := Endpoint{ID: id, Service: i.Service, Address: i.Address, Instance: i.ID, Generation: i.Generation, Published: d.Eligible, MaxConnections: i.MaxConnections, DecisionRevision: d.Revision, Reason: string(d.Reason)}
+	if ok && old.Generation == newValue.Generation && old.Published == newValue.Published && old.Address == newValue.Address && old.MaxConnections == newValue.MaxConnections && old.DecisionRevision == newValue.DecisionRevision {
 		return old, false, nil
 	}
 	newValue.Revision = c.next
