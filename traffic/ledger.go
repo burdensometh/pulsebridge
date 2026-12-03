@@ -51,17 +51,23 @@ func NewLedger() *Ledger {
 	return &Ledger{connections: map[string]Connection{}, next: 1, cursor: map[string]int{}}
 }
 
-func (l *Ledger) Open(id, service string, at time.Time, endpoints []publisher.Endpoint) (Connection, error) {
+// Picker selects the endpoint occupying a rotation position for a service
+// and reports whether any endpoint is currently selectable. It must be
+// consistent with a sorted round-robin over the service's published
+// endpoints; (*publisher.Catalog).Pick is the production implementation.
+type Picker func(service string, cursor int) (publisher.Endpoint, bool)
+
+// Open records a connection against the endpoint at the service's current
+// rotation position. The picker is consulted exactly once, under the ledger
+// lock, so concurrent opens always consume distinct rotation positions, and
+// the cursor advances only when an endpoint is actually selected.
+func (l *Ledger) Open(id, service string, at time.Time, pick Picker) (Connection, error) {
 	if id == "" || service == "" || at.IsZero() {
 		return Connection{}, errors.New("connection id, service and timestamp required")
 	}
-	valid := make([]publisher.Endpoint, 0)
-	for _, e := range endpoints {
-		if e.Published && e.Service == service {
-			valid = append(valid, e)
-		}
+	if pick == nil {
+		return Connection{}, errors.New("endpoint picker required")
 	}
-	sort.Slice(valid, func(i, j int) bool { return valid[i].ID < valid[j].ID })
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	attempt := Attempt{ID: l.next, Service: service, At: at}
@@ -71,14 +77,13 @@ func (l *Ledger) Open(id, service string, at time.Time, endpoints []publisher.En
 		l.attempts = append(l.attempts, attempt)
 		return Connection{}, errors.New(attempt.Reason)
 	}
-	if len(valid) == 0 {
+	ep, ok := pick(service, l.cursor[service])
+	if !ok {
 		attempt.Reason = "no published endpoint"
 		l.attempts = append(l.attempts, attempt)
 		return Connection{}, errors.New(attempt.Reason)
 	}
-	idx := l.cursor[service] % len(valid)
 	l.cursor[service]++
-	ep := valid[idx]
 	c := Connection{ID: id, Service: service, Endpoint: ep.ID, Instance: ep.Instance, Generation: ep.Generation, State: ConnOpen, OpenedAt: at, Revision: attempt.ID}
 	l.connections[id] = c
 	attempt.Accepted = true

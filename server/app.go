@@ -191,7 +191,7 @@ func (a *App) Advance(at time.Time) ([]traffic.Connection, error) {
 func (a *App) OpenConnection(id, service string, at time.Time) (traffic.Connection, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	c, err := a.Traffic.Open(id, service, at, a.Publication.Published(service))
+	c, err := a.Traffic.Open(id, service, at, a.Publication.Pick)
 	if err != nil {
 		return c, err
 	}

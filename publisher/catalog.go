@@ -32,11 +32,14 @@ type Change struct {
 type Catalog struct {
 	mu        sync.RWMutex
 	endpoints map[string]Endpoint
+	rotation  map[string][]string
 	changes   []Change
 	next      uint64
 }
 
-func NewCatalog() *Catalog                   { return &Catalog{endpoints: map[string]Endpoint{}, next: 1} }
+func NewCatalog() *Catalog {
+	return &Catalog{endpoints: map[string]Endpoint{}, rotation: map[string][]string{}, next: 1}
+}
 func endpointID(i lifecycle.Instance) string { return i.Service + "/" + i.ID }
 
 func (c *Catalog) Apply(i lifecycle.Instance, d qualification.Decision, at time.Time) (Endpoint, bool, error) {
@@ -65,8 +68,44 @@ func (c *Catalog) Apply(i lifecycle.Instance, d qualification.Decision, at time.
 		newValue.WithdrawnAt = at
 	}
 	c.endpoints[id] = newValue
+	c.rotateLocked(old, ok, newValue)
 	c.changes = append(c.changes, Change{Revision: newValue.Revision, Endpoint: newValue, At: at})
 	return newValue, true, nil
+}
+
+// rotateLocked keeps the per-service rotation set equal to the set of
+// published endpoints. It runs inside the catalog lock together with the
+// endpoint write, so the rotation set can never drift from the published
+// set and Pick never has to copy, filter or sort at selection time.
+func (c *Catalog) rotateLocked(old Endpoint, hadOld bool, new Endpoint) {
+	was := hadOld && old.Published
+	if was && (!new.Published || old.Service != new.Service) {
+		c.rotation[old.Service] = removeSorted(c.rotation[old.Service], old.ID)
+		if len(c.rotation[old.Service]) == 0 {
+			delete(c.rotation, old.Service)
+		}
+	}
+	if new.Published && (!was || old.Service != new.Service) {
+		c.rotation[new.Service] = insertSorted(c.rotation[new.Service], new.ID)
+	}
+}
+
+func insertSorted(ids []string, id string) []string {
+	i := sort.SearchStrings(ids, id)
+	if i < len(ids) && ids[i] == id {
+		return ids
+	}
+	ids = append(ids, "")
+	copy(ids[i+1:], ids[i:])
+	ids[i] = id
+	return ids
+}
+
+func removeSorted(ids []string, id string) []string {
+	if i := sort.SearchStrings(ids, id); i < len(ids) && ids[i] == id {
+		return append(ids[:i], ids[i+1:]...)
+	}
+	return ids
 }
 
 func (c *Catalog) WithdrawInstance(instance string, generation uint64, reason string, at time.Time) (Endpoint, bool, error) {
@@ -88,6 +127,10 @@ func (c *Catalog) WithdrawInstance(instance string, generation uint64, reason st
 		ep.Revision = c.next
 		c.next++
 		c.endpoints[id] = ep
+		c.rotation[ep.Service] = removeSorted(c.rotation[ep.Service], ep.ID)
+		if len(c.rotation[ep.Service]) == 0 {
+			delete(c.rotation, ep.Service)
+		}
 		c.changes = append(c.changes, Change{Revision: ep.Revision, Endpoint: ep, At: at})
 		return ep, true, nil
 	}
@@ -105,6 +148,25 @@ func (c *Catalog) Published(service string) []Endpoint {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// Pick returns the endpoint at rotation position cursor for a service,
+// choosing only among currently published endpoints in ascending endpoint ID
+// order, and reports false when the service has no published endpoint. The
+// result is identical to indexing Published(service) at cursor%len, but the
+// rotation set is maintained on publish and withdraw, so selection copies,
+// filters and sorts nothing.
+func (c *Catalog) Pick(service string, cursor int) (Endpoint, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ids := c.rotation[service]
+	if len(ids) == 0 {
+		return Endpoint{}, false
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	return c.endpoints[ids[cursor%len(ids)]], true
 }
 func (c *Catalog) All() []Endpoint {
 	c.mu.RLock()
@@ -166,9 +228,19 @@ func (c *Catalog) Restore(s State) error {
 	if s.Next == 0 {
 		s.Next = 1
 	}
+	rotation := map[string][]string{}
+	for _, e := range m {
+		if e.Published {
+			rotation[e.Service] = append(rotation[e.Service], e.ID)
+		}
+	}
+	for _, ids := range rotation {
+		sort.Strings(ids)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.endpoints = m
+	c.rotation = rotation
 	c.changes = append([]Change(nil), s.Changes...)
 	c.next = s.Next
 	return nil
