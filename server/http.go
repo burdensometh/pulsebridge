@@ -62,7 +62,7 @@ func (h *HTTP) instances(w http.ResponseWriter, r *http.Request) {
 }
 func (h *HTTP) instanceAction(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != 4 || parts[0] != "v1" || parts[1] != "instances" || parts[3] != "terminate" {
+	if len(parts) != 4 || parts[0] != "v1" || parts[1] != "instances" {
 		http.NotFound(w, r)
 		return
 	}
@@ -70,25 +70,45 @@ func (h *HTTP) instanceAction(w http.ResponseWriter, r *http.Request) {
 		method(w)
 		return
 	}
-	var q struct {
-		Generation uint64    `json:"generation"`
-		At         time.Time `json:"at"`
-		Grace      string    `json:"grace"`
+	switch parts[3] {
+	case "terminate":
+		var q struct {
+			Generation uint64    `json:"generation"`
+			At         time.Time `json:"at"`
+			Grace      string    `json:"grace"`
+		}
+		if !decode(w, r, &q) {
+			return
+		}
+		d, err := time.ParseDuration(q.Grace)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		v, err := h.App.Terminate(TerminateRequest{ID: parts[2], Generation: q.Generation, At: q.At, Grace: d})
+		if err != nil {
+			writeErr(w, status(err), err)
+			return
+		}
+		write(w, 200, v)
+	case "probe-takeover":
+		var q struct {
+			Generation uint64    `json:"generation"`
+			Session    uint64    `json:"session"`
+			At         time.Time `json:"at"`
+		}
+		if !decode(w, r, &q) {
+			return
+		}
+		v, err := h.App.Takeover(TakeoverRequest{ID: parts[2], Generation: q.Generation, Session: q.Session, At: q.At})
+		if err != nil {
+			writeErr(w, status(err), err)
+			return
+		}
+		write(w, 200, v)
+	default:
+		http.NotFound(w, r)
 	}
-	if !decode(w, r, &q) {
-		return
-	}
-	d, err := time.ParseDuration(q.Grace)
-	if err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	v, err := h.App.Terminate(TerminateRequest{ID: parts[2], Generation: q.Generation, At: q.At, Grace: d})
-	if err != nil {
-		writeErr(w, status(err), err)
-		return
-	}
-	write(w, 200, v)
 }
 func (h *HTTP) observations(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -207,7 +227,7 @@ func status(err error) int {
 	switch {
 	case errors.Is(err, lifecycle.ErrNotFound):
 		return 404
-	case errors.Is(err, lifecycle.ErrStaleGeneration), errors.Is(err, probe.ErrStale), errors.Is(err, probe.ErrOutOfOrder):
+	case errors.Is(err, lifecycle.ErrStaleGeneration), errors.Is(err, probe.ErrStale), errors.Is(err, probe.ErrOutOfOrder), errors.Is(err, probe.ErrStaleSession), errors.Is(err, probe.ErrSessionNotEstablished):
 		return 409
 	default:
 		return 422

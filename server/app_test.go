@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"pulsebridge/lifecycle"
 	"pulsebridge/probe"
 	"testing"
@@ -18,7 +19,7 @@ func readyApp(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	obs := func(kind probe.Kind, seq uint64, at time.Time) {
-		_, err := a.Observe(probe.Observation{Instance: "a", Generation: 1, Kind: kind, Sequence: seq, StartedAt: at, FinishedAt: at.Add(time.Millisecond), Success: true})
+		_, err := a.Observe(probe.Observation{Instance: "a", Generation: 1, Session: 1, Kind: kind, Sequence: seq, StartedAt: at, FinishedAt: at.Add(time.Millisecond), Success: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,11 +75,65 @@ func TestOldGenerationObservationCannotRepublish(t *testing.T) {
 	if _, err := a.Create(CreateRequest{ID: "a", Service: "svc", Address: "127.0.0.1:2", Generation: 2, At: base.Add(20 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := a.Observe(probe.Observation{Instance: "a", Generation: 1, Kind: probe.Readiness, Sequence: 99, StartedAt: base.Add(21 * time.Second), FinishedAt: base.Add(21 * time.Second), Success: true})
+	_, err := a.Observe(probe.Observation{Instance: "a", Generation: 1, Session: 1, Kind: probe.Readiness, Sequence: 99, StartedAt: base.Add(21 * time.Second), FinishedAt: base.Add(21 * time.Second), Success: true})
 	if err == nil {
 		t.Fatal("old observation accepted")
 	}
 	if len(a.Publication.Published("svc")) != 0 {
 		t.Fatal("new generation published without probes")
+	}
+}
+
+func TestProbeSessionTakeoverWithdrawsAndRequalifies(t *testing.T) {
+	a := readyApp(t)
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := len(a.Publication.Published("svc")); got != 1 {
+		t.Fatalf("expected published endpoint, got %d", got)
+	}
+	st, err := a.Takeover(TakeoverRequest{ID: "a", Generation: 1, Session: 2, At: base.Add(6 * time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Session != 2 {
+		t.Fatalf("session not advanced: %+v", st)
+	}
+	if c := st.Conditions[probe.Startup]; c.Healthy || c.ConsecutiveSuccess != 0 {
+		t.Fatalf("takeover inherited prior session progress: %+v", c)
+	}
+	if got := len(a.Publication.Published("svc")); got != 0 {
+		t.Fatal("endpoint still published after takeover")
+	}
+	if d, ok := a.Qualification.Get("a"); !ok || d.Eligible {
+		t.Fatalf("instance still eligible after takeover: %+v", d)
+	}
+	// A late result from the old session must not republish the endpoint.
+	_, err = a.Observe(probe.Observation{Instance: "a", Generation: 1, Session: 1, Kind: probe.Liveness, Sequence: 99, StartedAt: base.Add(7 * time.Second), FinishedAt: base.Add(7*time.Second + time.Millisecond), Success: true})
+	if !errors.Is(err, probe.ErrStaleSession) {
+		t.Fatalf("expected stale session, got %v", err)
+	}
+	// A session that skipped explicit takeover cannot report either.
+	_, err = a.Observe(probe.Observation{Instance: "a", Generation: 1, Session: 3, Kind: probe.Startup, Sequence: 1, StartedAt: base.Add(7 * time.Second), FinishedAt: base.Add(7*time.Second + time.Millisecond), Success: true})
+	if !errors.Is(err, probe.ErrSessionNotEstablished) {
+		t.Fatalf("expected unestablished session, got %v", err)
+	}
+	obs := func(kind probe.Kind, seq uint64, at time.Time) {
+		_, err := a.Observe(probe.Observation{Instance: "a", Generation: 1, Session: 2, Kind: kind, Sequence: seq, StartedAt: at, FinishedAt: at.Add(time.Millisecond), Success: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	obs(probe.Startup, 1, base.Add(7*time.Second))
+	if len(a.Publication.Published("svc")) != 0 {
+		t.Fatal("republished before startup threshold")
+	}
+	obs(probe.Startup, 2, base.Add(8*time.Second))
+	obs(probe.Readiness, 1, base.Add(9*time.Second))
+	if len(a.Publication.Published("svc")) != 0 {
+		t.Fatal("republished before readiness threshold")
+	}
+	obs(probe.Readiness, 2, base.Add(10*time.Second))
+	obs(probe.Liveness, 1, base.Add(11*time.Second))
+	if got := len(a.Publication.Published("svc")); got != 1 {
+		t.Fatal("did not requalify in new session")
 	}
 }

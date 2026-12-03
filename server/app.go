@@ -130,6 +130,33 @@ func (a *App) Observe(o probe.Observation) (qualification.Decision, error) {
 	}
 	return d, nil
 }
+
+type TakeoverRequest struct {
+	ID         string    `json:"id"`
+	Generation uint64    `json:"generation"`
+	Session    uint64    `json:"session"`
+	At         time.Time `json:"at"`
+}
+
+// Takeover establishes a new probe session for the current container
+// generation. Probe conditions reset, so the reconcile below immediately
+// withdraws any published endpoint; it is republished only after the new
+// session re-qualifies.
+func (a *App) Takeover(req TakeoverRequest) (probe.InstanceState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, err := a.Probes.Takeover(req.ID, req.Generation, req.Session, req.At)
+	if err != nil {
+		return probe.InstanceState{}, err
+	}
+	if _, err := a.reconcileLocked(req.ID, req.At); err != nil {
+		return probe.InstanceState{}, err
+	}
+	if err := a.persist(req.At); err != nil {
+		return probe.InstanceState{}, err
+	}
+	return st, nil
+}
 func (a *App) reconcileLocked(id string, at time.Time) (qualification.Decision, error) {
 	i, ok := a.Lifecycle.Get(id)
 	if !ok {

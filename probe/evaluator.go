@@ -9,9 +9,11 @@ import (
 )
 
 var (
-	ErrUnknownKind = errors.New("unknown probe kind")
-	ErrStale       = errors.New("stale probe observation")
-	ErrOutOfOrder  = errors.New("out-of-order probe observation")
+	ErrUnknownKind           = errors.New("unknown probe kind")
+	ErrStale                 = errors.New("stale probe observation")
+	ErrOutOfOrder            = errors.New("out-of-order probe observation")
+	ErrStaleSession          = errors.New("stale probe session")
+	ErrSessionNotEstablished = errors.New("probe session not established")
 )
 
 type Evaluator struct {
@@ -52,8 +54,38 @@ func (e *Evaluator) Register(instance string, generation uint64, started time.Ti
 	if ok && generation <= prior.Generation {
 		return fmt.Errorf("%w: current=%d", ErrStale, prior.Generation)
 	}
-	e.states[instance] = InstanceState{Instance: instance, Generation: generation, StartedAt: started, Conditions: map[Kind]Condition{Startup: {}, Readiness: {}, Liveness: {}}}
+	e.states[instance] = InstanceState{Instance: instance, Generation: generation, Session: 1, StartedAt: started, SessionStartedAt: started, Conditions: map[Kind]Condition{Startup: {}, Readiness: {}, Liveness: {}}}
 	return nil
+}
+
+// Takeover establishes a new probe session within the same container
+// generation. It is the only way a reconnected agent may restart its sequence
+// at 1: conditions are reset, so consecutive success counts are not inherited
+// and the instance must re-qualify before its endpoint is republished.
+func (e *Evaluator) Takeover(instance string, generation uint64, session uint64, at time.Time) (InstanceState, error) {
+	if at.IsZero() {
+		return InstanceState{}, errors.New("takeover timestamp is required")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.states[instance]
+	if !ok {
+		return InstanceState{}, errors.New("probe instance not registered")
+	}
+	if st.Generation != generation {
+		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrStale, st.Generation, generation)
+	}
+	if session <= st.Session {
+		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrStaleSession, st.Session, session)
+	}
+	if at.Before(st.SessionStartedAt) {
+		return InstanceState{}, fmt.Errorf("%w: takeover precedes current session", ErrStale)
+	}
+	st.Session = session
+	st.SessionStartedAt = at
+	st.Conditions = map[Kind]Condition{Startup: {}, Readiness: {}, Liveness: {}}
+	e.states[instance] = st
+	return cloneState(st), nil
 }
 
 func (e *Evaluator) Observe(o Observation) (InstanceState, error) {
@@ -66,6 +98,15 @@ func (e *Evaluator) Observe(o Observation) (InstanceState, error) {
 	if st.Generation != o.Generation {
 		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrStale, st.Generation, o.Generation)
 	}
+	if o.Session == 0 {
+		return InstanceState{}, errors.New("probe session is required")
+	}
+	if o.Session < st.Session {
+		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrStaleSession, st.Session, o.Session)
+	}
+	if o.Session > st.Session {
+		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrSessionNotEstablished, st.Session, o.Session)
+	}
 	p, ok := e.policies[o.Kind]
 	if !ok {
 		return InstanceState{}, ErrUnknownKind
@@ -74,8 +115,8 @@ func (e *Evaluator) Observe(o Observation) (InstanceState, error) {
 	if o.Sequence <= c.LastSequence {
 		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrOutOfOrder, c.LastSequence, o.Sequence)
 	}
-	if o.StartedAt.Before(st.StartedAt) {
-		return InstanceState{}, fmt.Errorf("%w: observation precedes generation", ErrStale)
+	if o.StartedAt.Before(st.SessionStartedAt) {
+		return InstanceState{}, fmt.Errorf("%w: observation precedes session", ErrStale)
 	}
 	if o.FinishedAt.Before(o.StartedAt) {
 		return InstanceState{}, errors.New("probe completion precedes start")
@@ -181,8 +222,11 @@ func (e *Evaluator) Restore(s State) error {
 		return err
 	}
 	for _, v := range s.Instances {
-		if v.Instance == "" || v.Generation == 0 {
+		if v.Instance == "" || v.Generation == 0 || v.Session == 0 {
 			return errors.New("invalid restored probe instance")
+		}
+		if v.SessionStartedAt.IsZero() {
+			v.SessionStartedAt = v.StartedAt
 		}
 		n.states[v.Instance] = cloneState(v)
 	}

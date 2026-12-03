@@ -29,6 +29,7 @@ func DefaultPolicies() map[Kind]Policy {
 type Observation struct {
 	Instance   string        `json:"instance"`
 	Generation uint64        `json:"generation"`
+	Session    uint64        `json:"session"`
 	Kind       Kind          `json:"kind"`
 	Sequence   uint64        `json:"sequence"`
 	StartedAt  time.Time     `json:"started_at"`
@@ -51,8 +52,10 @@ type Condition struct {
 }
 
 type InstanceState struct {
-	Instance   string             `json:"instance"`
-	Generation uint64             `json:"generation"`
-	StartedAt  time.Time          `json:"started_at"`
-	Conditions map[Kind]Condition `json:"conditions"`
+	Instance         string             `json:"instance"`
+	Generation       uint64             `json:"generation"`
+	Session          uint64             `json:"session"`
+	StartedAt        time.Time          `json:"started_at"`
+	SessionStartedAt time.Time          `json:"session_started_at"`
+	Conditions       map[Kind]Condition `json:"conditions"`
 }

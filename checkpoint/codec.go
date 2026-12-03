@@ -19,7 +19,7 @@ import (
 	"pulsebridge/traffic"
 )
 
-const CurrentVersion = 2
+const CurrentVersion = 3
 
 type State struct {
 	Version       int                 `json:"version"`
@@ -103,7 +103,8 @@ func Decode(r io.Reader) (State, error) {
 		}
 		return migrateV1(old)
 	}
-	if head.Version != CurrentVersion {
+	// Version 2 checkpoints predate probe sessions and are migrated in memory.
+	if head.Version != 2 && head.Version != CurrentVersion {
 		return State{}, fmt.Errorf("unsupported checkpoint version %d", head.Version)
 	}
 	sum := sha256.Sum256(head.State)
@@ -113,6 +114,11 @@ func Decode(r io.Reader) (State, error) {
 	var s State
 	if err := json.Unmarshal(head.State, &s); err != nil {
 		return State{}, err
+	}
+	if head.Version == 2 {
+		if err := migrateV2(&s); err != nil {
+			return State{}, err
+		}
 	}
 	if s.Version != CurrentVersion {
 		return State{}, errors.New("inner checkpoint version mismatch")
@@ -170,6 +176,23 @@ func Load(path string) (State, error) {
 	return Decode(f)
 }
 
+func migrateV2(s *State) error {
+	if s.Version != 2 {
+		return errors.New("inner checkpoint version mismatch")
+	}
+	for i := range s.Probes.Instances {
+		inst := &s.Probes.Instances[i]
+		if inst.Session == 0 {
+			inst.Session = 1
+		}
+		if inst.SessionStartedAt.IsZero() {
+			inst.SessionStartedAt = inst.StartedAt
+		}
+	}
+	s.Version = CurrentVersion
+	return nil
+}
+
 func migrateV1(old LegacyV1) (State, error) {
 	if old.Version != 1 {
 		return State{}, errors.New("legacy checkpoint is not version 1")
@@ -194,7 +217,7 @@ func migrateV1(old LegacyV1) (State, error) {
 		for k, ok := range vals {
 			conds[k] = probe.Condition{Known: true, Healthy: ok, ConsecutiveSuccess: btoi(ok), ConsecutiveFailure: btoi(!ok), LastSequence: 1, LastObservation: v.ObservedAt, LastTransition: v.ObservedAt}
 		}
-		out.Probes.Instances = append(out.Probes.Instances, probe.InstanceState{Instance: v.ID, Generation: v.Generation, StartedAt: v.ObservedAt, Conditions: conds})
+		out.Probes.Instances = append(out.Probes.Instances, probe.InstanceState{Instance: v.ID, Generation: v.Generation, Session: 1, StartedAt: v.ObservedAt, SessionStartedAt: v.ObservedAt, Conditions: conds})
 		eligible := v.Running && v.Startup && v.Ready && v.Live
 		reason := qualification.ReasonEligible
 		if !eligible {
