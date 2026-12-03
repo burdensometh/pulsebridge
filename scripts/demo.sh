@@ -18,4 +18,27 @@ curl -fsS -X POST http://127.0.0.1:18080/v1/traffic/conn-1/open -H 'content-type
 curl -fsS -X POST http://127.0.0.1:18080/v1/instances/demo-1/terminate -H 'content-type: application/json' -d '{"generation":1,"at":"2026-11-30T08:00:07Z","grace":"5s"}' >/dev/null
 curl -fsS -X POST http://127.0.0.1:18080/v1/advance -H 'content-type: application/json' -d '{"at":"2026-11-30T08:00:12Z"}' >/dev/null
 curl -fsS 'http://127.0.0.1:18080/v1/snapshot?at=2026-11-30T08:00:12Z'
+echo
+echo "== watch cursor=0 before compaction: all endpoint revisions in order =="
+curl -fsS 'http://127.0.0.1:18080/v1/watch?cursor=0'
+echo
+echo "== compact through revision 6 (revs 1-6 dropped; rev7 withdraw retained) =="
+curl -fsS -X POST http://127.0.0.1:18080/v1/compact -H 'content-type: application/json' -d '{"through":6}'
+echo
+echo "== stale observer cursor=0 (< floor 6): recomputable snapshot + new cursor =="
+curl -fsS 'http://127.0.0.1:18080/v1/watch?cursor=0'
+echo
+echo "== valid floor cursor=6: only the later revision (rev7) =="
+curl -fsS 'http://127.0.0.1:18080/v1/watch?cursor=6'
+echo
+echo "== restart server from the same checkpoint =="
+kill "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+"$tmp/pulsebridge" -listen 127.0.0.1:18080 -state "$tmp/state.json" >"$tmp/server2.log" 2>&1 &
+pid=$!
+i=0
+while ! curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; do i=$((i+1)); [ "$i" -lt 100 ] || { cat "$tmp/server2.log"; exit 1; }; sleep .05; done
+echo "== after restart, floor must not regress: cursor=0 still resyncs at floor 6 =="
+curl -fsS 'http://127.0.0.1:18080/v1/watch?cursor=0'
+echo
 

@@ -34,6 +34,11 @@ type Catalog struct {
 	endpoints map[string]Endpoint
 	changes   []Change
 	next      uint64
+	// floor is the compaction lower bound: every change with
+	// Revision <= floor has been removed from changes, while its effect is
+	// already materialized in endpoints. floor is monotonic and is persisted
+	// so a restart never moves it backwards.
+	floor uint64
 }
 
 func NewCatalog() *Catalog                   { return &Catalog{endpoints: map[string]Endpoint{}, next: 1} }
@@ -132,12 +137,16 @@ type State struct {
 	Endpoints []Endpoint `json:"endpoints"`
 	Changes   []Change   `json:"changes"`
 	Next      uint64     `json:"next"`
+	// Floor is the persisted compaction lower bound. Revisions at or below
+	// Floor are no longer present in Changes; the Endpoints slice already
+	// reflects their effect. Zero means nothing has been compacted.
+	Floor uint64 `json:"floor"`
 }
 
 func (c *Catalog) Export() State {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	s := State{Changes: append([]Change(nil), c.changes...), Next: c.next}
+	s := State{Changes: append([]Change(nil), c.changes...), Next: c.next, Floor: c.floor}
 	for _, e := range c.endpoints {
 		s.Endpoints = append(s.Endpoints, e)
 	}
@@ -166,10 +175,22 @@ func (c *Catalog) Restore(s State) error {
 	if s.Next == 0 {
 		s.Next = 1
 	}
+	// The floor can never exceed the highest revision ever assigned: the
+	// revision at the compaction point is always represented either by a
+	// retained change or by the endpoint state it produced.
+	if s.Floor > max {
+		return fmt.Errorf("compaction floor %d exceeds latest revision %d", s.Floor, max)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.endpoints = m
 	c.changes = append([]Change(nil), s.Changes...)
 	c.next = s.Next
+	// A restored checkpoint is the authoritative persisted lineage, but the
+	// floor is a lower bound by definition: never let it decrease against a
+	// catalog that already carries a newer one (e.g. repeated Restore).
+	if s.Floor > c.floor {
+		c.floor = s.Floor
+	}
 	return nil
 }
