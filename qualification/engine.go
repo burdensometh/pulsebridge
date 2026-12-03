@@ -18,6 +18,9 @@ const (
 	ReasonStartupPending   Reason = "startup_pending"
 	ReasonReadinessFailed  Reason = "readiness_failed"
 	ReasonLivenessFailed   Reason = "liveness_failed"
+	ReasonStartupStale     Reason = "startup_stale"
+	ReasonReadinessStale   Reason = "readiness_stale"
+	ReasonLivenessStale    Reason = "liveness_stale"
 	ReasonObservationStale Reason = "observation_stale"
 	ReasonTerminating      Reason = "terminating"
 	ReasonStopped          Reason = "stopped"
@@ -76,18 +79,34 @@ func (e *Engine) Evaluate(inst lifecycle.Instance, ps probe.InstanceState, now t
 		d.Eligible = false
 		d.Reason = ReasonStopped
 	case lifecycle.PhaseRunning:
-		if !startup.Healthy {
+		switch {
+		case !startup.Healthy:
 			d.Eligible = false
 			d.Reason = ReasonStartupPending
-		} else if !ready.Healthy {
+		case !ready.Healthy:
 			d.Eligible = false
 			d.Reason = ReasonReadinessFailed
-		} else if e.policy.RequireLiveness && !live.Healthy {
+		case e.policy.RequireLiveness && !live.Healthy:
 			d.Eligible = false
 			d.Reason = ReasonLivenessFailed
-		} else if now.Sub(ready.LastObservation) > e.policy.MaxObservationAge {
-			d.Eligible = false
-			d.Reason = ReasonObservationStale
+		default:
+			// Every required probe is healthy; freshness is then
+			// adjudicated per kind against the observation-age policy.
+			// The deadline boundary itself remains valid: an observation
+			// is expired only when its age is strictly greater than the
+			// limit. The first expired kind in startup -> readiness ->
+			// liveness order supplies the accurate withdrawal reason.
+			switch {
+			case observationExpired(startup, now, e.policy.MaxObservationAge):
+				d.Eligible = false
+				d.Reason = ReasonStartupStale
+			case observationExpired(ready, now, e.policy.MaxObservationAge):
+				d.Eligible = false
+				d.Reason = ReasonReadinessStale
+			case e.policy.RequireLiveness && observationExpired(live, now, e.policy.MaxObservationAge):
+				d.Eligible = false
+				d.Reason = ReasonLivenessStale
+			}
 		}
 	default:
 		d.Eligible = false
@@ -167,4 +186,11 @@ func max(a, b uint64) uint64 {
 		return a
 	}
 	return b
+}
+
+// observationExpired reports whether a probe condition's latest evidence is
+// older than limit. Age exactly equal to the limit is still fresh, so the
+// expiry test is strictly greater than the deadline.
+func observationExpired(c probe.Condition, now time.Time, limit time.Duration) bool {
+	return now.Sub(c.LastObservation) > limit
 }
