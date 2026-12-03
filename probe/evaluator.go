@@ -63,10 +63,56 @@ func (e *Evaluator) Observe(o Observation) (InstanceState, error) {
 	if !ok {
 		return InstanceState{}, fmt.Errorf("probe instance not registered")
 	}
+	next, err := applyObservation(st, o, e.policies)
+	if err != nil {
+		return InstanceState{}, err
+	}
+	e.states[o.Instance] = next
+	return cloneState(next), nil
+}
+
+// PreviewGroup applies obs in request order to a transient copy of the
+// instance state without modifying the evaluator. It returns the resulting
+// state and the index (within obs) of the first observation that rejected the
+// group; failedIndex is -1 when every observation applied. A group is
+// validated as a unit: a rejection leaves the evaluator untouched and the
+// caller must not commit the returned state.
+func (e *Evaluator) PreviewGroup(instance string, obs []Observation) (InstanceState, int, error) {
+	if len(obs) == 0 {
+		return InstanceState{}, -1, errors.New("empty observation group")
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	st, ok := e.states[instance]
+	if !ok {
+		return InstanceState{}, 0, fmt.Errorf("probe instance not registered")
+	}
+	cur := cloneState(st)
+	for i, o := range obs {
+		next, err := applyObservation(cur, o, e.policies)
+		if err != nil {
+			return InstanceState{}, i, err
+		}
+		cur = next
+	}
+	return cur, -1, nil
+}
+
+// CommitState publishes a state previously produced by PreviewGroup.
+func (e *Evaluator) CommitState(s InstanceState) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.states[s.Instance] = cloneState(s)
+}
+
+// applyObservation validates o against st and returns the advanced state. The
+// input state and its condition map are never mutated; the returned state owns
+// a private copy of the conditions map. The semantics mirror Observe exactly.
+func applyObservation(st InstanceState, o Observation, policies map[Kind]Policy) (InstanceState, error) {
 	if st.Generation != o.Generation {
 		return InstanceState{}, fmt.Errorf("%w: current=%d supplied=%d", ErrStale, st.Generation, o.Generation)
 	}
-	p, ok := e.policies[o.Kind]
+	p, ok := policies[o.Kind]
 	if !ok {
 		return InstanceState{}, ErrUnknownKind
 	}
@@ -114,9 +160,9 @@ func (e *Evaluator) Observe(o Observation) (InstanceState, error) {
 	if was != c.Healthy || c.LastTransition.IsZero() {
 		c.LastTransition = o.FinishedAt
 	}
-	st.Conditions[o.Kind] = c
-	e.states[o.Instance] = st
-	return cloneState(st), nil
+	next := cloneState(st)
+	next.Conditions[o.Kind] = c
+	return next, nil
 }
 
 func (e *Evaluator) State(id string) (InstanceState, bool) {

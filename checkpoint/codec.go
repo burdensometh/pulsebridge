@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"pulsebridge/batch"
 	"pulsebridge/lifecycle"
 	"pulsebridge/probe"
 	"pulsebridge/publisher"
@@ -29,6 +30,7 @@ type State struct {
 	Qualification qualification.State `json:"qualification"`
 	Publication   publisher.State     `json:"publication"`
 	Traffic       traffic.State       `json:"traffic"`
+	Batches       batch.State         `json:"batches"`
 }
 
 type Envelope struct {

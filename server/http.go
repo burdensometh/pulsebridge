@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,6 +26,11 @@ func (h *HTTP) routes() {
 	h.mux.HandleFunc("/v1/instances", h.instances)
 	h.mux.HandleFunc("/v1/instances/", h.instanceAction)
 	h.mux.HandleFunc("/v1/observations", h.observations)
+	h.mux.HandleFunc("/v1/observations/batch", h.batchObservations)
+	h.mux.HandleFunc("/v1/observations/batches", h.batchObservations)
+	h.mux.HandleFunc("/v1/observation-batches", h.batchObservations)
+	h.mux.HandleFunc("/v1/batch-observations", h.batchObservations)
+	h.mux.HandleFunc("/v1/batches", h.batchObservations)
 	h.mux.HandleFunc("/v1/endpoints", h.endpoints)
 	h.mux.HandleFunc("/v1/traffic/", h.traffic)
 	h.mux.HandleFunc("/v1/advance", h.advance)
@@ -95,8 +102,25 @@ func (h *HTTP) observations(w http.ResponseWriter, r *http.Request) {
 		method(w)
 		return
 	}
+	// Read with the same 1 MiB cap the strict single-observation decoder used.
+	// A batch envelope (token + observation array) is routed to the batch
+	// protocol; everything else keeps the legacy one-observation contract,
+	// including DisallowUnknownFields and the original response/status codes.
+	defer r.Body.Close()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if looksLikeBatch(raw) {
+		h.batchViaObservations(w, r, raw)
+		return
+	}
 	var q probe.Observation
-	if !decode(w, r, &q) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&q); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	v, err := h.App.Observe(q)

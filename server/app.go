@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"pulsebridge/batch"
 	"pulsebridge/checkpoint"
 	"pulsebridge/lifecycle"
 	"pulsebridge/probe"
@@ -22,6 +23,7 @@ type App struct {
 	Qualification *qualification.Engine
 	Publication   *publisher.Catalog
 	Traffic       *traffic.Ledger
+	Batches       *batch.Store
 	statePath     string
 	failSave      bool
 }
@@ -31,7 +33,7 @@ func New(statePath string) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &App{Lifecycle: lifecycle.NewRegistry(), Probes: p, Qualification: qualification.New(qualification.Policy{MaxObservationAge: 10 * time.Second, RequireLiveness: true}), Publication: publisher.NewCatalog(), Traffic: traffic.NewLedger(), statePath: statePath}, nil
+	return &App{Lifecycle: lifecycle.NewRegistry(), Probes: p, Qualification: qualification.New(qualification.Policy{MaxObservationAge: 10 * time.Second, RequireLiveness: true}), Publication: publisher.NewCatalog(), Traffic: traffic.NewLedger(), Batches: batch.NewStore(), statePath: statePath}, nil
 }
 
 func LoadOrNew(statePath string) (*App, error) {
@@ -68,10 +70,13 @@ func (a *App) restore(s checkpoint.State) error {
 	if err := a.Publication.Restore(s.Publication); err != nil {
 		return err
 	}
-	return a.Traffic.Restore(s.Traffic)
+	if err := a.Traffic.Restore(s.Traffic); err != nil {
+		return err
+	}
+	return a.Batches.Restore(s.Batches)
 }
 func (a *App) snapshot(at time.Time) checkpoint.State {
-	return checkpoint.State{Version: checkpoint.CurrentVersion, SavedAt: at, Lifecycle: a.Lifecycle.Export(), Probes: a.Probes.Export(), Qualification: a.Qualification.Export(), Publication: a.Publication.Export(), Traffic: a.Traffic.Export()}
+	return checkpoint.State{Version: checkpoint.CurrentVersion, SavedAt: at, Lifecycle: a.Lifecycle.Export(), Probes: a.Probes.Export(), Qualification: a.Qualification.Export(), Publication: a.Publication.Export(), Traffic: a.Traffic.Export(), Batches: a.Batches.Export()}
 }
 func (a *App) persist(at time.Time) error {
 	if a.failSave {
