@@ -27,9 +27,13 @@ func DefaultPolicies() map[Kind]Policy {
 }
 
 type Observation struct {
-	Instance   string        `json:"instance"`
-	Generation uint64        `json:"generation"`
-	Kind       Kind          `json:"kind"`
+	Instance   string `json:"instance"`
+	Generation uint64 `json:"generation"`
+	Kind       Kind   `json:"kind"`
+	// Name names a startup sub-check when Kind is Startup. Empty keeps the
+	// legacy single startup gate. Named startup observations are only accepted
+	// once a named startup-check configuration has been installed.
+	Name       string        `json:"name,omitempty"`
 	Sequence   uint64        `json:"sequence"`
 	StartedAt  time.Time     `json:"started_at"`
 	FinishedAt time.Time     `json:"finished_at"`
@@ -51,8 +55,9 @@ type Condition struct {
 }
 
 type InstanceState struct {
-	Instance   string             `json:"instance"`
-	Generation uint64             `json:"generation"`
-	StartedAt  time.Time          `json:"started_at"`
-	Conditions map[Kind]Condition `json:"conditions"`
+	Instance      string                       `json:"instance"`
+	Generation    uint64                       `json:"generation"`
+	StartedAt     time.Time                    `json:"started_at"`
+	Conditions    map[Kind]Condition           `json:"conditions"`
+	StartupChecks map[string]StartupCheckState `json:"startup_checks,omitempty"`
 }

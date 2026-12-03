@@ -15,9 +15,10 @@ var (
 )
 
 type Evaluator struct {
-	mu       sync.RWMutex
-	policies map[Kind]Policy
-	states   map[string]InstanceState
+	mu            sync.RWMutex
+	policies      map[Kind]Policy
+	startupChecks map[string]StartupCheck
+	states        map[string]InstanceState
 }
 
 func NewEvaluator(policies map[Kind]Policy) (*Evaluator, error) {
@@ -32,7 +33,7 @@ func NewEvaluator(policies map[Kind]Policy) (*Evaluator, error) {
 		}
 		copyPolicies[k] = p
 	}
-	return &Evaluator{policies: copyPolicies, states: map[string]InstanceState{}}, nil
+	return &Evaluator{policies: copyPolicies, startupChecks: map[string]StartupCheck{}, states: map[string]InstanceState{}}, nil
 }
 
 func validatePolicy(p Policy) error {
@@ -52,13 +53,23 @@ func (e *Evaluator) Register(instance string, generation uint64, started time.Ti
 	if ok && generation <= prior.Generation {
 		return fmt.Errorf("%w: current=%d", ErrStale, prior.Generation)
 	}
-	e.states[instance] = InstanceState{Instance: instance, Generation: generation, StartedAt: started, Conditions: map[Kind]Condition{Startup: {}, Readiness: {}, Liveness: {}}}
+	st := InstanceState{Instance: instance, Generation: generation, StartedAt: started, Conditions: map[Kind]Condition{Startup: {}, Readiness: {}, Liveness: {}}, StartupChecks: map[string]StartupCheckState{}}
+	for name, cfg := range e.startupChecks {
+		st.StartupChecks[name] = newStartupCheckState(cfg, cfg.Fingerprint())
+	}
+	e.states[instance] = st
 	return nil
 }
 
 func (e *Evaluator) Observe(o Observation) (InstanceState, error) {
+	if o.Kind == Startup && o.Name != "" {
+		return e.observeStartupNamed(o)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if o.Kind == Startup && len(e.startupChecks) > 0 {
+		return InstanceState{}, errors.New("named startup sub-checks are configured: startup observations must carry a check name")
+	}
 	st, ok := e.states[o.Instance]
 	if !ok {
 		return InstanceState{}, fmt.Errorf("probe instance not registered")
@@ -154,21 +165,33 @@ func cloneState(s InstanceState) InstanceState {
 		m[k] = v
 	}
 	s.Conditions = m
+	if s.StartupChecks != nil {
+		sc := map[string]StartupCheckState{}
+		for k, v := range s.StartupChecks {
+			sc[k] = v
+		}
+		s.StartupChecks = sc
+	}
 	return s
 }
 
 type State struct {
-	Policies  map[Kind]Policy `json:"policies"`
-	Instances []InstanceState `json:"instances"`
+	Policies      map[Kind]Policy `json:"policies"`
+	StartupChecks []StartupCheck  `json:"startup_checks,omitempty"`
+	Instances     []InstanceState `json:"instances"`
 }
 
 func (e *Evaluator) Export() State {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	s := State{Policies: map[Kind]Policy{}}
+	s := State{Policies: map[Kind]Policy{}, StartupChecks: make([]StartupCheck, 0, len(e.startupChecks))}
 	for k, v := range e.policies {
 		s.Policies[k] = v
 	}
+	for _, c := range e.startupChecks {
+		s.StartupChecks = append(s.StartupChecks, c)
+	}
+	sort.Slice(s.StartupChecks, func(i, j int) bool { return s.StartupChecks[i].Name < s.StartupChecks[j].Name })
 	for _, v := range e.states {
 		s.Instances = append(s.Instances, cloneState(v))
 	}
@@ -180,6 +203,13 @@ func (e *Evaluator) Restore(s State) error {
 	if err != nil {
 		return err
 	}
+	for _, c := range s.StartupChecks {
+		nc, err := validateStartupCheck(c)
+		if err != nil {
+			return err
+		}
+		n.startupChecks[nc.Name] = nc
+	}
 	for _, v := range s.Instances {
 		if v.Instance == "" || v.Generation == 0 {
 			return errors.New("invalid restored probe instance")
@@ -189,6 +219,7 @@ func (e *Evaluator) Restore(s State) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.policies = n.policies
+	e.startupChecks = n.startupChecks
 	e.states = n.states
 	return nil
 }

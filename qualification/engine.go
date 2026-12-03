@@ -32,6 +32,10 @@ type Decision struct {
 	EvaluatedAt   time.Time `json:"evaluated_at"`
 	ProbeSequence uint64    `json:"probe_sequence"`
 	EventOrdinal  uint64    `json:"event_ordinal"`
+	// StartupChecks is the per-named-sub-check runtime view that produced
+	// the startup gate. It is empty when the legacy single startup gate is
+	// in use.
+	StartupChecks map[string]probe.StartupCheckState `json:"startup_checks,omitempty"`
 }
 
 type Policy struct {
@@ -61,6 +65,12 @@ func (e *Engine) Evaluate(inst lifecycle.Instance, ps probe.InstanceState, now t
 		return Decision{}, fmt.Errorf("lifecycle and probe identities differ")
 	}
 	d := Decision{Instance: inst.ID, Generation: inst.Generation, EvaluatedAt: now, EventOrdinal: inst.LastEventOrdinal, Reason: ReasonEligible, Eligible: true}
+	if len(ps.StartupChecks) > 0 {
+		d.StartupChecks = make(map[string]probe.StartupCheckState, len(ps.StartupChecks))
+		for name, sc := range ps.StartupChecks {
+			d.StartupChecks[name] = sc
+		}
+	}
 	startup := ps.Conditions[probe.Startup]
 	ready := ps.Conditions[probe.Readiness]
 	live := ps.Conditions[probe.Liveness]

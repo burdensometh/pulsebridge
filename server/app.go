@@ -84,6 +84,83 @@ func (a *App) persist(at time.Time) error {
 }
 func (a *App) InjectSaveFailure(v bool) { a.mu.Lock(); defer a.mu.Unlock(); a.failSave = v }
 
+// StartupChecks returns the active named startup sub-check configuration.
+func (a *App) StartupChecks() []probe.StartupCheck { return a.Probes.StartupChecks() }
+
+// StartupCheck returns one named startup sub-check configuration.
+func (a *App) StartupCheck(name string) (probe.StartupCheck, bool) {
+	return a.Probes.StartupCheck(name)
+}
+
+// ConfigureStartupChecks atomically replaces the complete named startup
+// sub-check set. Configuration changes invalidate the prior successes of
+// changed checks (inside the probe evaluator); unchanged checks keep their
+// results. Every instance is re-qualified immediately so an incomplete new
+// set withdraws any published endpoint rather than publishing on a
+// half-configured startup gate.
+func (a *App) ConfigureStartupChecks(checks []probe.StartupCheck, at time.Time) ([]probe.StartupCheck, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if err := a.Probes.SetStartupChecks(checks); err != nil {
+		return nil, err
+	}
+	if err := a.reconcileStartupGateLocked(at); err != nil {
+		return nil, err
+	}
+	if err := a.persist(at); err != nil {
+		return nil, err
+	}
+	return a.Probes.StartupChecks(), nil
+}
+
+// UpsertStartupCheck adds or replaces one named startup sub-check. Only that
+// check's prior successes are invalidated when its configuration changes.
+func (a *App) UpsertStartupCheck(check probe.StartupCheck, at time.Time) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if err := a.Probes.UpsertStartupCheck(check); err != nil {
+		return err
+	}
+	if err := a.reconcileStartupGateLocked(at); err != nil {
+		return err
+	}
+	return a.persist(at)
+}
+
+// RemoveStartupCheck removes one named startup sub-check and re-evaluates
+// all instances against the remaining required set.
+func (a *App) RemoveStartupCheck(name string, at time.Time) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if err := a.Probes.RemoveStartupCheck(name); err != nil {
+		return err
+	}
+	if err := a.reconcileStartupGateLocked(at); err != nil {
+		return err
+	}
+	return a.persist(at)
+}
+
+// reconcileStartupGateLocked re-runs qualification and publication for every
+// instance after a startup configuration change. Caller holds a.mu.
+func (a *App) reconcileStartupGateLocked(at time.Time) error {
+	for _, inst := range a.Lifecycle.List() {
+		if _, err := a.reconcileLocked(inst.ID, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type CreateRequest struct {
 	ID         string    `json:"id"`
 	Service    string    `json:"service"`
