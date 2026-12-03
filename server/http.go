@@ -25,6 +25,8 @@ func (h *HTTP) routes() {
 	h.mux.HandleFunc("/v1/instances/", h.instanceAction)
 	h.mux.HandleFunc("/v1/observations", h.observations)
 	h.mux.HandleFunc("/v1/endpoints", h.endpoints)
+	h.mux.HandleFunc("/v1/services", h.services)
+	h.mux.HandleFunc("/v1/services/", h.serviceAction)
 	h.mux.HandleFunc("/v1/traffic/", h.traffic)
 	h.mux.HandleFunc("/v1/advance", h.advance)
 	h.mux.HandleFunc("/v1/snapshot", h.snapshot)
@@ -116,6 +118,37 @@ func (h *HTTP) endpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, 200, h.App.Publication.Published(r.URL.Query().Get("service")))
+}
+func (h *HTTP) services(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		method(w)
+		return
+	}
+	write(w, 200, h.App.Services())
+}
+func (h *HTTP) serviceAction(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) != 4 || parts[0] != "v1" || parts[1] != "services" || parts[3] != "policy" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		method(w)
+		return
+	}
+	var q struct {
+		MinHealthy int       `json:"min_healthy"`
+		At         time.Time `json:"at"`
+	}
+	if !decode(w, r, &q) {
+		return
+	}
+	st, err := h.App.SetServicePolicy(parts[2], q.MinHealthy, q.At)
+	if err != nil {
+		writeErr(w, status(err), err)
+		return
+	}
+	write(w, 200, st)
 }
 func (h *HTTP) traffic(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")

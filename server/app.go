@@ -143,10 +143,61 @@ func (a *App) reconcileLocked(id string, at time.Time) (qualification.Decision, 
 	if err != nil {
 		return d, err
 	}
-	if _, _, err := a.Publication.Apply(i, d, at); err != nil {
+	if _, err := a.reconcileServiceLocked(i.Service, at); err != nil {
 		return d, err
 	}
 	return d, nil
+}
+
+// reconcileServiceLocked publishes or withholds every endpoint of a service in
+// one step. Qualification decisions for instances that did not just produce an
+// observation are reused as committed, so the healthy count is derived from a
+// single current view of the service rather than from partially updated
+// endpoints. Only current generations are supplied; superseded generations are
+// therefore never counted twice.
+func (a *App) reconcileServiceLocked(service string, at time.Time) ([]publisher.Change, error) {
+	entries := make([]publisher.Evaluation, 0)
+	for _, i := range a.Lifecycle.List() {
+		if i.Service != service {
+			continue
+		}
+		d, ok := a.Qualification.Get(i.ID)
+		if !ok || d.Generation != i.Generation {
+			continue
+		}
+		// A committed decision only speaks for an instance that is still
+		// running. Once termination, stopping or a restart has moved the
+		// lifecycle on, the instance stops contributing to the service's
+		// healthy count even though no new probe observation arrived.
+		if i.Phase != lifecycle.PhaseRunning && d.Eligible {
+			d.Eligible = false
+			switch i.Phase {
+			case lifecycle.PhaseTerminating:
+				d.Reason = qualification.ReasonTerminating
+			case lifecycle.PhaseStopped:
+				d.Reason = qualification.ReasonStopped
+			default:
+				d.Reason = qualification.ReasonNotRunning
+			}
+		}
+		entries = append(entries, publisher.Evaluation{Instance: i, Decision: d})
+	}
+	return a.Publication.ApplyBatch(service, at, entries)
+}
+
+func (a *App) SetServicePolicy(service string, minHealthy int, at time.Time) (publisher.ServiceStatus, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.Publication.SetServicePolicy(service, minHealthy); err != nil {
+		return publisher.ServiceStatus{}, err
+	}
+	if _, err := a.reconcileServiceLocked(service, at); err != nil {
+		return publisher.ServiceStatus{}, err
+	}
+	if err := a.persist(at); err != nil {
+		return publisher.ServiceStatus{}, err
+	}
+	return a.Publication.ServiceStatus(service), nil
 }
 
 type TerminateRequest struct {
@@ -163,9 +214,15 @@ func (a *App) Terminate(r TerminateRequest) (lifecycle.Instance, error) {
 	if err != nil {
 		return i, err
 	}
-	if _, _, err := a.Publication.WithdrawInstance(r.ID, r.Generation, "terminating", r.At); err != nil {
+	// Re-derive the whole service view: the terminating instance leaves the
+	// healthy count, and the remaining instances cross the gate together if
+	// that drop takes the service below its threshold.
+	if _, err := a.reconcileServiceLocked(i.Service, r.At); err != nil {
 		return i, err
 	}
+	// Only connections that already exist are drained. New connection
+	// attempts are evaluated against the recomputed endpoint set and are
+	// rejected while the service is below its threshold.
 	a.Traffic.BeginDrain(r.ID, r.Generation, i.GraceDeadline)
 	if err := a.persist(r.At); err != nil {
 		return i, err
@@ -217,7 +274,14 @@ func (a *App) Snapshot(at time.Time) checkpoint.State {
 	defer a.mu.Unlock()
 	return a.snapshot(at)
 }
+func (a *App) Services() []publisher.ServiceStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Publication.ServiceStatuses()
+}
 func (a *App) Validate() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for _, e := range a.Publication.Published("") {
 		i, ok := a.Lifecycle.Get(e.Instance)
 		if !ok {
@@ -226,9 +290,11 @@ func (a *App) Validate() error {
 		if i.Generation != e.Generation {
 			return fmt.Errorf("published endpoint %s generation mismatch", e.ID)
 		}
-		d, ok := a.Qualification.Get(e.Instance)
-		if !ok || !d.Eligible {
+		if !e.Eligible {
 			return fmt.Errorf("published endpoint %s lacks eligible decision", e.ID)
+		}
+		if st := a.Publication.ServiceStatus(e.Service); st.BelowThreshold {
+			return fmt.Errorf("service %s publishes endpoints below healthy threshold %d", e.Service, st.MinHealthy)
 		}
 	}
 	return nil
