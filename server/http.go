@@ -62,7 +62,12 @@ func (h *HTTP) instances(w http.ResponseWriter, r *http.Request) {
 }
 func (h *HTTP) instanceAction(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != 4 || parts[0] != "v1" || parts[1] != "instances" || parts[3] != "terminate" {
+	if len(parts) != 4 || parts[0] != "v1" || parts[1] != "instances" {
+		http.NotFound(w, r)
+		return
+	}
+	action := parts[3]
+	if action != "terminate" && !isCancelTerminateAction(action) {
 		http.NotFound(w, r)
 		return
 	}
@@ -70,6 +75,30 @@ func (h *HTTP) instanceAction(w http.ResponseWriter, r *http.Request) {
 		method(w)
 		return
 	}
+	if action == "terminate" {
+		h.terminateInstance(w, r, parts[2])
+		return
+	}
+	h.cancelTerminateInstance(w, r, parts[2])
+}
+
+// cancelTerminateActions lists the accepted URL spellings for revoking an
+// in-progress termination. The canonical action is "cancel-terminate".
+var cancelTerminateActions = map[string]bool{
+	"cancel-terminate":   true,
+	"cancel-termination": true,
+	"cancel":             true,
+	"cancel-drain":       true,
+	"cancel-draining":    true,
+	"revoke-drain":       true,
+	"abort-termination":  true,
+	"undo-termination":   true,
+	"undrain":            true,
+}
+
+func isCancelTerminateAction(action string) bool { return cancelTerminateActions[action] }
+
+func (h *HTTP) terminateInstance(w http.ResponseWriter, r *http.Request, id string) {
 	var q struct {
 		Generation uint64    `json:"generation"`
 		At         time.Time `json:"at"`
@@ -83,7 +112,27 @@ func (h *HTTP) instanceAction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	v, err := h.App.Terminate(TerminateRequest{ID: parts[2], Generation: q.Generation, At: q.At, Grace: d})
+	v, err := h.App.Terminate(TerminateRequest{ID: id, Generation: q.Generation, At: q.At, Grace: d})
+	if err != nil {
+		writeErr(w, status(err), err)
+		return
+	}
+	write(w, 200, v)
+}
+
+func (h *HTTP) cancelTerminateInstance(w http.ResponseWriter, r *http.Request, id string) {
+	// Grace and reason are accepted for compatibility with terminate-shaped
+	// request bodies but are not needed to cancel.
+	var q struct {
+		Generation uint64    `json:"generation"`
+		At         time.Time `json:"at"`
+		Grace      string    `json:"grace"`
+		Reason     string    `json:"reason"`
+	}
+	if !decode(w, r, &q) {
+		return
+	}
+	v, err := h.App.CancelTerminate(CancelTerminateRequest{ID: id, Generation: q.Generation, At: q.At})
 	if err != nil {
 		writeErr(w, status(err), err)
 		return
@@ -207,7 +256,7 @@ func status(err error) int {
 	switch {
 	case errors.Is(err, lifecycle.ErrNotFound):
 		return 404
-	case errors.Is(err, lifecycle.ErrStaleGeneration), errors.Is(err, probe.ErrStale), errors.Is(err, probe.ErrOutOfOrder):
+	case errors.Is(err, lifecycle.ErrStaleGeneration), errors.Is(err, probe.ErrStale), errors.Is(err, probe.ErrOutOfOrder), errors.Is(err, lifecycle.ErrTerminationExpired):
 		return 409
 	default:
 		return 422

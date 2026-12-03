@@ -34,11 +34,16 @@ type Instance struct {
 type EventKind string
 
 const (
-	EventCreated          EventKind = "created"
-	EventStarted          EventKind = "started"
-	EventTerminationBegun EventKind = "termination_begun"
-	EventStopped          EventKind = "stopped"
+	EventCreated              EventKind = "created"
+	EventStarted              EventKind = "started"
+	EventTerminationBegun     EventKind = "termination_begun"
+	EventTerminationCancelled EventKind = "termination_cancelled"
+	EventStopped              EventKind = "stopped"
 )
+
+// EventDrainCancelled is an alias for EventTerminationCancelled for callers
+// that phrase the operation as revoking the drain.
+const EventDrainCancelled EventKind = EventTerminationCancelled
 
 type Event struct {
 	Ordinal    uint64    `json:"ordinal"`
@@ -50,9 +55,10 @@ type Event struct {
 }
 
 var (
-	ErrNotFound        = errors.New("instance not found")
-	ErrStaleGeneration = errors.New("stale instance generation")
-	ErrInvalidPhase    = errors.New("invalid lifecycle phase transition")
+	ErrNotFound           = errors.New("instance not found")
+	ErrStaleGeneration    = errors.New("stale instance generation")
+	ErrInvalidPhase       = errors.New("invalid lifecycle phase transition")
+	ErrTerminationExpired = errors.New("termination grace deadline already reached")
 )
 
 type Registry struct {
@@ -112,6 +118,36 @@ func (r *Registry) Stop(id string, generation uint64, at time.Time) (Instance, e
 		item.Phase, item.StoppedAt = PhaseStopped, at
 		return nil
 	})
+}
+
+// CancelTermination revokes an in-progress termination so the instance
+// returns to the running phase. Recovery is only accepted while the instance
+// is still Terminating (the container is alive and has not been stopped) and
+// the supplied timestamp is strictly before the grace deadline. A deadline
+// that has elapsed, or an instance that is already Stopped, can never be
+// revived by this operation.
+func (r *Registry) CancelTermination(id string, generation uint64, at time.Time) (Instance, error) {
+	return r.transition(id, generation, at, EventTerminationCancelled, func(item *Instance) error {
+		if item.Phase != PhaseTerminating {
+			return fmt.Errorf("%w: phase is %s", ErrInvalidPhase, item.Phase)
+		}
+		if at.Before(item.TerminationAt) {
+			return errors.New("cancel timestamp precedes termination begin")
+		}
+		if !at.Before(item.GraceDeadline) {
+			return fmt.Errorf("%w: grace_deadline=%s at=%s", ErrTerminationExpired, item.GraceDeadline.Format(time.RFC3339Nano), at.Format(time.RFC3339Nano))
+		}
+		item.Phase = PhaseRunning
+		item.TerminationAt = time.Time{}
+		item.GraceDeadline = time.Time{}
+		return nil
+	})
+}
+
+// CancelTerminate is an alias for CancelTermination, matching the naming used
+// by the application layer and the HTTP action.
+func (r *Registry) CancelTerminate(id string, generation uint64, at time.Time) (Instance, error) {
+	return r.CancelTermination(id, generation, at)
 }
 
 func (r *Registry) transition(id string, generation uint64, at time.Time, kind EventKind, fn func(*Instance) error) (Instance, error) {

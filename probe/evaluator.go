@@ -125,6 +125,34 @@ func (e *Evaluator) State(id string) (InstanceState, bool) {
 	s, ok := e.states[id]
 	return cloneState(s), ok
 }
+
+// ResetReadiness withdraws the current readiness verdict for the given
+// generation and clears its consecutive-success streak. After a termination
+// is cancelled the endpoint must not receive new traffic on the strength of
+// the pre-drain readiness result: readiness has to be re-confirmed by fresh
+// observations meeting the configured success threshold before qualification
+// becomes eligible again.
+//
+// The sequence fence is intentionally preserved (LastSequence is untouched), so
+// observations already consumed can never be replayed as new confirmation.
+func (e *Evaluator) ResetReadiness(instance string, generation uint64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.states[instance]
+	if !ok {
+		return fmt.Errorf("probe instance not registered")
+	}
+	if st.Generation != generation {
+		return fmt.Errorf("%w: current=%d supplied=%d", ErrStale, st.Generation, generation)
+	}
+	c := st.Conditions[Readiness]
+	c.Healthy = false
+	c.ConsecutiveSuccess = 0
+	st.Conditions[Readiness] = c
+	e.states[instance] = st
+	return nil
+}
+
 func (e *Evaluator) Remove(id string, generation uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()

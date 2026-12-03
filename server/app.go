@@ -172,6 +172,69 @@ func (a *App) Terminate(r TerminateRequest) (lifecycle.Instance, error) {
 	}
 	return i, nil
 }
+
+// CancelTerminateRequest is the caller supplied payload for cancelling an
+// in-progress termination. The timestamp is the operator's observation time
+// and must precede the termination grace deadline.
+type CancelTerminateRequest struct {
+	ID         string    `json:"id"`
+	Generation uint64    `json:"generation"`
+	At         time.Time `json:"at"`
+}
+
+// CancelTerminationRequest is an alias for CancelTerminateRequest, matching
+// the alternative phrasing of the operation.
+type CancelTerminationRequest = CancelTerminateRequest
+
+// CancelTerminate revokes a mistakenly triggered termination before its grace
+// deadline. The lifecycle phase returns to running and the instance's
+// termination/deadline stamps are cleared; connections that were draining are
+// restored to open while connections already closed by the deadline stay
+// closed. The readiness verdict is invalidated and qualification is
+// re-evaluated immediately, so the endpoint remains unpublished and new
+// connections are rejected until fresh readiness observations re-confirm
+// health.
+func (a *App) CancelTerminate(r CancelTerminateRequest) (lifecycle.Instance, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i, err := a.Lifecycle.CancelTermination(r.ID, r.Generation, r.At)
+	if err != nil {
+		return i, err
+	}
+	a.Traffic.CancelDrain(r.ID, r.Generation, r.At)
+	if err := a.Probes.ResetReadiness(r.ID, r.Generation); err != nil {
+		return i, err
+	}
+	if _, err := a.reconcileLocked(r.ID, r.At); err != nil {
+		return i, err
+	}
+	if err := a.persist(r.At); err != nil {
+		return i, err
+	}
+	return i, nil
+}
+
+// CancelTermination is the name-phrased alias for CancelTerminate.
+func (a *App) CancelTermination(r CancelTerminationRequest) (lifecycle.Instance, error) {
+	return a.CancelTerminate(r)
+}
+
+// CancelTerminateAt is a flat-argument convenience wrapper around
+// CancelTerminate.
+func (a *App) CancelTerminateAt(id string, generation uint64, at time.Time) (lifecycle.Instance, error) {
+	return a.CancelTerminate(CancelTerminateRequest{ID: id, Generation: generation, At: at})
+}
+
+// CancelTerminationAt is the name-phrased flat-argument wrapper.
+func (a *App) CancelTerminationAt(id string, generation uint64, at time.Time) (lifecycle.Instance, error) {
+	return a.CancelTerminateAt(id, generation, at)
+}
+
+// CancelDrain is a flat-argument alias for the full cancel-termination flow.
+func (a *App) CancelDrain(id string, generation uint64, at time.Time) (lifecycle.Instance, error) {
+	return a.CancelTerminateAt(id, generation, at)
+}
+
 func (a *App) Advance(at time.Time) ([]traffic.Connection, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

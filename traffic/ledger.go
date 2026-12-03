@@ -103,6 +103,36 @@ func (l *Ledger) BeginDrain(instance string, generation uint64, deadline time.Ti
 	}
 	return n
 }
+
+// CancelDrain undoes a drain for the given instance generation: connections
+// that are still in the draining state return to open and their drain
+// deadline is cleared. Connections already closed (including those closed
+// when the grace deadline expired, or closed explicitly) are not touched and
+// cannot be revived. It returns the number of connections restored.
+//
+// The optional timestamp is accepted for call-site symmetry with the rest of
+// the ledger; restoration itself is state-only.
+func (l *Ledger) CancelDrain(instance string, generation uint64, _ ...time.Time) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for id, c := range l.connections {
+		if c.Instance == instance && c.Generation == generation && c.State == ConnDraining {
+			c.State = ConnOpen
+			c.DrainDeadline = time.Time{}
+			c.Revision = l.next
+			l.next++
+			l.connections[id] = c
+			n++
+		}
+	}
+	return n
+}
+
+// RestoreDrain is an alias for CancelDrain.
+func (l *Ledger) RestoreDrain(instance string, generation uint64, at ...time.Time) int {
+	return l.CancelDrain(instance, generation, at...)
+}
 func (l *Ledger) Close(id, reason string, at time.Time) (Connection, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
